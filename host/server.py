@@ -38,6 +38,16 @@ class ServerMixin:
     # (see _launch_server_process).
     _start_warning = None
 
+    # The reader thread of the last run that was started (see
+    # _retire_output_queue).
+    _output_reader = None
+
+    # The time limit of the wait for that thread when a stop is
+    # finalized, so that it can hand over the server's last lines: one
+    # queue tick. (The call takes longer than its limit while other
+    # Python threads keep the interpreter busy.)
+    OUTPUT_TAIL_WAIT_SECS = 0.1
+
     # ------------------------------------------------------------------
     # Server control
     # ------------------------------------------------------------------
@@ -204,13 +214,20 @@ class ServerMixin:
         except Exception:
             LOG.exception("autorun scheduler start failed")
         self._discord_on_server_start()
-        # Fresh queue per run — a stale end-of-stream marker left over
-        # from the previous run's reader thread must never be misread
-        # as THIS process exiting (see _read_output).
-        self.output_queue = queue.Queue()
-        reader = threading.Thread(target=self._read_output, daemon=True)
+        # Each run owns its output queue. Its reader thread and its
+        # queue tick are handed that queue and use no other. So the
+        # end-of-stream marker of an earlier run is never misread as
+        # THIS process exiting, and the tick of an earlier run ends by
+        # itself (see _read_output, _process_queue and
+        # _retire_output_queue).
+        run_queue = queue.Queue()
+        self.output_queue = run_queue
+        reader = threading.Thread(target=self._read_output,
+                                  args=(self.server_process, run_queue),
+                                  daemon=True)
+        self._output_reader = reader
         reader.start()
-        self.after(100, self._process_queue)
+        self.after(100, self._process_queue, run_queue)
         self._schedule_autosave()
         self._apply_cron_schedule()
 
@@ -446,7 +463,51 @@ class ServerMixin:
         self._finalize_stop()
 
 
+    def _retire_output_queue(self):
+        """The run that was asked to stop is over (see _finalize_stop):
+        handle what its reader thread has queued, the way the queue
+        tick would have, then take the queue out of use.
+
+        Two timers see the process end, in either order: the exit poll
+        of stop_server and the queue tick. When the poll is first, the
+        run's last lines and its end-of-stream marker can still be in
+        the queue, with one tick waiting. They are read here, while the
+        window still holds this run, and the marker is dropped: it is
+        the end that was asked for. From then on the queue is no longer
+        the window's. The waiting tick ends without reading anything
+        (_process_queue), and what the reader thread queues later, the
+        marker included, is never read. Left to that tick, the marker
+        was handled as a crash of a server that had just been stopped.
+
+        The marker is dropped as well when the server had ended by
+        itself and the tick had not read that yet when the stop was
+        asked for: that run is recorded as a stop, with no crash report.
+
+        The reader thread can be a few lines behind the process. It
+        ends by itself once the process is gone, so it is waited for
+        first, with OUTPUT_TAIL_WAIT_SECS as the limit: it does not end
+        while another process holds the server's output pipe.
+        """
+        run_queue = getattr(self, "output_queue", None)
+        if run_queue is None:
+            return
+        reader = self._output_reader
+        try:
+            if reader is not None and reader.is_alive():
+                reader.join(self.OUTPUT_TAIL_WAIT_SECS)
+        except Exception:
+            LOG.exception("waiting for the stopped server's output failed")
+        try:
+            self._handle_queued_output(run_queue)
+        except Exception:
+            LOG.exception("handling the stopped server's last output failed")
+        self.output_queue = queue.Queue()
+
+
     def _finalize_stop(self):
+        # First the server's last lines, while this is still the run
+        # that is stopping. Nothing of it is read after this call.
+        self._retire_output_queue()
         self._shutdown_in_progress = False
         self.is_running = False
         self.start_time = None
@@ -586,13 +647,16 @@ class ServerMixin:
     # ------------------------------------------------------------------
     # Output handling
     # ------------------------------------------------------------------
-    def _read_output(self):
-        proc = self.server_process
-        # Capture the queue for THIS run — start_server swaps in a fresh
-        # queue per launch, so a lingering reader from a previous run can
-        # never inject its end-of-stream marker (None) into the new run
-        # and trigger spurious crash detection.
-        q = self.output_queue
+    def _read_output(self, proc=None, run_queue=None):
+        # The process and the queue of THIS run, as _launch_server_process
+        # hands them over (called with neither: the window's own, as they
+        # are now). Every launch makes a fresh queue and a finalized stop
+        # retires the old one, so a lingering reader from a previous run
+        # can never inject its end-of-stream marker (None) into the new
+        # run and trigger spurious crash detection.
+        if proc is None:
+            proc = self.server_process
+        q = self.output_queue if run_queue is None else run_queue
         try:
             stdout = proc.stdout
             while True:
@@ -609,32 +673,55 @@ class ServerMixin:
         q.put(None)
 
 
-    def _process_queue(self):
+    def _handle_queued_output(self, run_queue) -> bool:
+        """Handle what is in `run_queue` now, in the order the reader
+        thread queued it. True when the end-of-stream marker was
+        reached: the reader thread queues nothing after it.
+
+        The read ends as soon as the queue is no longer the window's.
+        Nothing a line makes the window do today finalizes a stop. If
+        the handling of a line ever does, the rest of that run is left
+        unread like everything else of a run that is over (see
+        _retire_output_queue), its end-of-stream marker included."""
         try:
-            try:
-                while True:
-                    item = self.output_queue.get_nowait()
-                    if item is None:
-                        self._on_process_exit_unexpected()
-                        return
-                    if (isinstance(item, tuple) and len(item) == 3
-                            and item[0] == "__system__"):
-                        _, msg, tag = item
-                        try:
-                            self.append_console(msg, tag)
-                        except Exception:
-                            LOG.exception("system msg append failed")
-                        continue
+            while run_queue is self.output_queue:
+                item = run_queue.get_nowait()
+                if item is None:
+                    return True
+                if (isinstance(item, tuple) and len(item) == 3
+                        and item[0] == "__system__"):
+                    _, msg, tag = item
                     try:
-                        self._handle_server_line(item)
+                        self.append_console(msg, tag)
                     except Exception:
-                        LOG.exception("handler failed on: %r", item)
-            except queue.Empty:
-                pass
+                        LOG.exception("system msg append failed")
+                    continue
+                try:
+                    self._handle_server_line(item)
+                except Exception:
+                    LOG.exception("handler failed on: %r", item)
+        except queue.Empty:
+            pass
+        return False
+
+
+    def _process_queue(self, run_queue):
+        """The queue tick of one run: every 100 ms for as long as that
+        run is on and its queue is the window's."""
+        if run_queue is not self.output_queue:
+            # The run this tick belongs to is over: its stop was
+            # finalized and its queue retired (_retire_output_queue).
+            # Nothing of it is read any more, its end-of-stream marker
+            # least of all, and the tick is not set again.
+            return
+        try:
+            if self._handle_queued_output(run_queue):
+                self._on_process_exit_unexpected()
+                return
         except Exception:
             LOG.exception("_process_queue outer")
         if self.is_running:
-            self.after(100, self._process_queue)
+            self.after(100, self._process_queue, run_queue)
 
 
     def _handle_server_line(self, raw: str):

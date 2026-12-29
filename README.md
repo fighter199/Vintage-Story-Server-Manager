@@ -589,7 +589,7 @@ engine, autorun scheduler, player timers, settings migration, chat-log
 store, backup manager (family pruning, reason prefixes), backup/restore
 zip round-trips, profiles, savegame reading and chunk deletion, the
 Discord poster (webhook client, scheduler, worker, savegame → PNG map
-rendering), and utility helpers — 1057 tests at the time of writing.
+rendering), and utility helpers — 1111 tests at the time of writing.
 
 ```bash
 python run_tests.py            # stdlib-only runner (+ optional ruff/pyflakes lint)
