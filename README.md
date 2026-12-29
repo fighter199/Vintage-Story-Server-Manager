@@ -6,7 +6,7 @@ Tkinter, styled as an amber CRT terminal, with zero required
 dependencies — download, point it at `VintagestoryServer.exe`, press
 **▶ Start**.
 
-Current version: **3.8.1**
+Current version: **3.8.2**
 
 ## Feature highlights
 
@@ -619,6 +619,23 @@ path or missing prerequisite, `2` snippet mismatch (nothing written),
 containing `VSSM.py`.
 
 ## Recent changes
+
+### v3.8.2 (December 2026)
+
+- **A normal stop is no longer handled as a crash** — about one stop in
+  ten was: it wrote a crash report and, with auto-restart on, brought
+  the server back by itself.
+- **Chat can't pass as server events** — a player's chat text is no
+  longer read as a join, a leave, a player list or a role reply, and
+  each role reply is matched to the right player.
+- **Roles stay current** — OP and de-OP from the player menu now apply
+  to role-gated custom commands at once, not after a rejoin.
+- **Windows server start** — the server program now starts without a
+  hidden console, which closes a way to fake lines in its output. If
+  you start the server through a `.bat` or `.cmd` file, VSSM warns that
+  this protection doesn't apply; point it at the `.exe` instead.
+- Allowed roles on custom commands remain a convenience, not a security
+  boundary.
 
 ### v3.8.1 (October 2026)
 
