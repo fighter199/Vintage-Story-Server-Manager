@@ -589,7 +589,7 @@ engine, autorun scheduler, player timers, settings migration, chat-log
 store, backup manager (family pruning, reason prefixes), backup/restore
 zip round-trips, profiles, savegame reading and chunk deletion, the
 Discord poster (webhook client, scheduler, worker, savegame → PNG map
-rendering), and utility helpers — 1111 tests at the time of writing.
+rendering), and utility helpers — 1121 tests at the time of writing.
 
 ```bash
 python run_tests.py            # stdlib-only runner (+ optional ruff/pyflakes lint)
@@ -625,6 +625,12 @@ containing `VSSM.py`.
 - **A normal stop is no longer handled as a crash** — about one stop in
   ten was: it wrote a crash report and, with auto-restart on, brought
   the server back by itself.
+- **Auto-restart after a hard crash works** — a server that was killed
+  or crashed without closing its savegame leaves two files beside it
+  (`-wal`, `-shm`). VSSM waited a minute for them to go away, which
+  they never do, and then gave up. It now starts the server again once
+  nothing has written to the savegame for 3 seconds. The same applies
+  to a restart where the server had to be killed.
 - **Chat can't pass as server events** — a player's chat text is no
   longer read as a join, a leave, a player list or a role reply, and
   each role reply is matched to the right player.

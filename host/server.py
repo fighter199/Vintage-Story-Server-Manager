@@ -318,9 +318,18 @@ class ServerMixin:
     # We can detect the lock cheaply: try to open the file in r+b mode
     # (read+write, no truncation, no append). Windows refuses with
     # PermissionError if any other process holds an exclusive handle,
-    # which is exactly the failure mode we want to wait out. Stray
-    # -journal / -wal sidecar files also indicate SQLite recovery
-    # may be needed and are treated as "not ready yet".
+    # which is exactly the failure mode we want to wait out.
+    #
+    # SQLite's files beside the savegame (-journal, -wal, -shm) are
+    # there for as long as a program has it open, and a server that
+    # closes it takes them away. One that was killed, or that crashed
+    # hard, leaves them, and nothing takes them away again but the
+    # next server that opens the savegame, which repairs it from them.
+    # So they are waited for only while they may still be in use:
+    # until they are gone, or until nothing has written to them or to
+    # the savegame for REST_SECS. (Waiting for them to go away, as
+    # this did before, meant that auto-restart after such an end never
+    # started the server again.)
     #
     # The wait is bounded: after WAIT_CAP_SECS we surface a clear
     # error and DO NOT launch the server, instead of blindly retrying
@@ -386,12 +395,34 @@ class ServerMixin:
         return locked, sidecars
 
 
+    def _savegame_files_state(self) -> tuple:
+        """The size and the time of last change of every savegame file
+        and of SQLite's files beside it. Two looks that give the same
+        answer mean that nothing wrote to them in between."""
+        state = []
+        for db in self._savegame_db_files():
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                try:
+                    found = os.stat(db + suffix)
+                except OSError:
+                    continue
+                state.append((db + suffix, found.st_size, found.st_mtime_ns))
+        return tuple(sorted(state))
+
+
     def _wait_for_savegame_unlocked_then(self, then_call, *,
                                           context: str = "restart",
                                           attempts: int = 0,
-                                          started: float = 0.0) -> None:
+                                          started: float = 0.0,
+                                          resting: tuple = ()) -> None:
         """Poll the savegame .vcdbs file every 500 ms; once it's
-        writable AND has no stray sidecar files, call `then_call()`.
+        writable AND nothing beside it is still in use, call
+        `then_call()`.
+
+        SQLite's files beside the savegame count as no longer in use
+        when they are gone, or when nothing has written to them or to
+        the savegame for REST_SECS: then the last run left them (see
+        the comment above _savegame_db_files).
 
         Bounded at WAIT_CAP_SECS so we never hang forever. If the
         cap is hit, we surface a notification + log line and DO NOT
@@ -400,13 +431,30 @@ class ServerMixin:
         error).
         """
         WAIT_CAP_SECS = 60
+        REST_SECS = 3
         POLL_MS = 500
+        now = time.time()
         if started <= 0:
-            started = time.time()
+            started = now
         locked, sidecars = self._savegame_lock_status()
-        if not locked and not sidecars:
-            if attempts > 0:
-                waited_ms = int((time.time() - started) * 1000)
+        # `resting`: what the files looked like, and since when they
+        # have looked like that.
+        state = self._savegame_files_state()
+        if not resting or resting[0] != state:
+            resting = (state, now)
+        left_by_the_last_run = bool(sidecars) and now - resting[1] >= REST_SECS
+        names = ", ".join(os.path.basename(p) for p in sidecars)
+        if not locked and (not sidecars or left_by_the_last_run):
+            if left_by_the_last_run:
+                self.append_console(
+                    f"Nothing has written to the savegame for {REST_SECS}s "
+                    f"— proceeding with {context}. The server repairs it "
+                    f"as it starts.", "system")
+                LOG.info("savegame not closed by the last run (%s), at rest "
+                         "for %ds: going on with %s",
+                         names, REST_SECS, context)
+            elif attempts > 0:
+                waited_ms = int((now - started) * 1000)
                 self.append_console(
                     f"Savegame lock cleared after {waited_ms} ms — "
                     f"proceeding with {context}.",
@@ -418,7 +466,7 @@ class ServerMixin:
             except Exception:
                 LOG.exception("post-lock-wait callback failed (%s)", context)
             return
-        elapsed = time.time() - started
+        elapsed = now - started
         if elapsed >= WAIT_CAP_SECS:
             # Don't relaunch into a guaranteed crash. Surface the
             # exact files still locked so the user knows what to
@@ -427,9 +475,8 @@ class ServerMixin:
             if locked:
                 blockers.append("locked: " + ", ".join(
                     os.path.basename(p) for p in locked))
-            if sidecars:
-                blockers.append("sidecars: " + ", ".join(
-                    os.path.basename(p) for p in sidecars))
+            if sidecars and not left_by_the_last_run:
+                blockers.append("still written to: " + names)
             detail = "; ".join(blockers) if blockers else "unknown"
             msg = (f"Savegame still locked after {WAIT_CAP_SECS}s — "
                    f"{context} aborted ({detail}). Check for a "
@@ -445,14 +492,21 @@ class ServerMixin:
         # Log progress on the first poll only — periodic polling
         # logs would spam the console for slow-clearing locks.
         if attempts == 0:
-            self.append_console(
-                f"Waiting for savegame lock to clear before {context}…",
-                "system")
+            if sidecars and not locked:
+                self.append_console(
+                    f"The last run did not close the savegame ({names}). "
+                    f"Checking that nothing still writes to it before "
+                    f"{context}…", "system")
+            else:
+                self.append_console(
+                    f"Waiting for savegame lock to clear before {context}…",
+                    "system")
         self.after(POLL_MS, lambda: self._wait_for_savegame_unlocked_then(
             then_call,
             context=context,
             attempts=attempts + 1,
-            started=started))
+            started=started,
+            resting=resting))
 
 
     def _force_kill_and_finalize(self, proc):
