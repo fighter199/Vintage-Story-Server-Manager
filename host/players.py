@@ -3,7 +3,7 @@ host/players.py — Players: the player list and resource panel, playtime tracki
 join/leave and /list parsing, the player-count poll and the
 player-aware restart/shutdown guards.
 
-Methods of ServerManagerApp (VSSM.py), moved here unchanged.
+Methods of ServerManagerApp (VSSM.py).
 """
 from __future__ import annotations
 
@@ -12,13 +12,17 @@ from tkinter import messagebox
 from typing import Callable
 
 # ── Local packages ─────────────────────────────────────────────────────
-from core.constants import (LOG)
-from core.parsers import (parse_player_event, split_client_list)
+from core.constants import (LOG, OPERATOR_ROLES)
+from core.parsers import (LIST_EMPTY_WORDS, MAX_PLAYER_NAME_LEN,
+                          is_player_name, is_role_reply,
+                          parse_console_echo, parse_player_event,
+                          parse_role_response, split_client_list)
 from core.settings import (save_settings)
 from core.utils import (fmt_size)
 from ui.theme import (Theme)
 from ui.widgets import (Sparkline, ScrollableFrame, panel_header)
 from core.player_timers import fmt_duration
+from core.role_lookup import RoleLookups
 
 # Optional psutil
 try:
@@ -119,12 +123,15 @@ class PlayersMixin:
             except Exception:
                 pass
 
-        # Show role badge if known
-        role = self._player_roles.get(name)
-        if role:
-            tk.Label(row, text=f"[{role}]",
-                     fg=Theme.AMBER_DIM, bg=Theme.BG_PANEL,
-                     font=self.F_SMALL).pack(side=tk.LEFT, padx=(4, 0))
+        # Role badge. The label is there (empty) before the role is
+        # known, and kept on self._player_role_labels, so that a role
+        # can be shown or taken off without drawing every row again
+        # (_show_player_role).
+        role_lbl = tk.Label(row, text=self._role_badge_text(name),
+                            fg=Theme.AMBER_DIM, bg=Theme.BG_PANEL,
+                            font=self.F_SMALL)
+        role_lbl.pack(side=tk.LEFT, padx=(4, 0))
+        self._player_role_labels[name] = role_lbl
 
         # Playtime labels — pinned to the RIGHT edge of the row. Total
         # is packed first so it appears outside (further-right) of the
@@ -276,12 +283,130 @@ class PlayersMixin:
 
     def _op_player(self, name):
         if self._run_admin_cmd(f"/op {name}"):
-            self._operators.add(name)
+            self._role_command_sent(name, "admin")
 
 
     def _deop_player(self, name):
         if self._run_admin_cmd(f"/player {name} role suplayer"):
+            self._role_command_sent(name, "suplayer")
+
+
+    def _role_command_sent(self, name, expected_role):
+        """A command that changes `name`'s role went to the server.
+
+        Custom chat commands are gated on the role held here, so it has
+        to follow the change at once: a de-OPed player must not keep
+        admin-only commands until they next rejoin. The role is set to
+        what the command asks for and then looked up again, so the
+        server's own answer has the last word.
+        """
+        if name not in self._players:
+            return      # left while the menu was open; nothing to track
+        self._set_player_role(name, expected_role, confirmed=False)
+        # A server that reports its commands will report this one, and
+        # that report brings the new lookup (_track_player_roles), so
+        # the lookup is left to it. A server that reports nothing gives
+        # no such moment, and the lookup is written here. Should the
+        # command or its report get lost, the next player list asks
+        # (_sync_players_from_list).
+        if not self._role_lookups.server_echoes:
+            self._role_lookups.request(name)
+
+
+    def _set_player_role(self, name, role, confirmed=True):
+        """Record `role` for `name`. `confirmed` is False when the role
+        is only what a command just sent asks for, not yet the server's
+        own answer."""
+        was = self._player_roles.get(name)
+        self._player_roles[name] = role
+        if role in OPERATOR_ROLES:
+            self._operators.add(name)
+        else:
             self._operators.discard(name)
+        if confirmed:
+            self._unconfirmed_roles.discard(name)
+        else:
+            self._unconfirmed_roles.add(name)
+        self._role_retries.pop(name, None)
+        if was != role:
+            self._show_player_role(name)
+
+
+    def _forget_player_role(self, name):
+        """Stop going by the role held for `name`. Until the server has
+        been asked again the player counts as having no role."""
+        had_role = self._player_roles.pop(name, None) is not None
+        was_operator = name in self._operators
+        self._operators.discard(name)
+        self._unconfirmed_roles.discard(name)
+        self._role_retries.pop(name, None)
+        if had_role or was_operator:
+            self._show_player_role(name)
+
+
+    def _role_badge_text(self, name) -> str:
+        role = self._player_roles.get(name)
+        return f"[{role}]" if role else ""
+
+
+    def _show_player_role(self, name):
+        """Put the role held for `name` on their row.
+
+        Only that row's label changes. Drawing every row again here
+        would be done once per player when one command changes many
+        roles, and once more for each answer that follows.
+        """
+        label = self._player_role_labels.get(name)
+        if label is not None:
+            try:
+                label.configure(text=self._role_badge_text(name))
+                return
+            except Exception:
+                pass    # most likely the row is gone: draw them all
+        self._rerender_players()
+
+
+    def _players_meant_by(self, target: str) -> list:
+        """The listed players a role command could be about. `target`
+        is what the command names, as typed."""
+        named = [p for p in self._players if p.lower() == target.lower()]
+        if named:
+            # The server takes a name in any case. With two listed
+            # names that differ only in case it is one of those two.
+            return named
+        if is_player_name(target) and len(target) <= MAX_PLAYER_NAME_LEN:
+            return []           # somebody who is not online
+        # A selector ("o[]") or a uid: it could be anyone.
+        return list(self._players)
+
+
+    def _track_player_roles(self, line: str):
+        """Follow one line of server output for player roles.
+
+        A role reply does not name its player; _role_lookups works out
+        who it is about. A console command that changes a role, whoever
+        sent it, makes the role held here out of date: it is dropped at
+        once and looked up again.
+        """
+        command = parse_console_echo(line)
+        if command is not None:
+            target = self._role_lookups.on_console_echo(
+                command, listed=self._players)
+            if target is not None:
+                for name in self._players_meant_by(target):
+                    self._forget_player_role(name)
+                    self._role_lookups.request(name)
+            return
+        if not is_role_reply(line):
+            return
+        # Claimed even when no role can be read from it (two stored
+        # records with one name give two roles on one line): it is
+        # still the answer to its lookup. Left unclaimed, the next
+        # role reply, whoever it is about, would be taken for it.
+        who = self._role_lookups.claim_reply()
+        role = parse_role_response(line)
+        if role is not None and who in self._players:
+            self._set_player_role(who, role)
 
 
     def _run_admin_cmd(self, cmd):
@@ -379,6 +504,10 @@ class PlayersMixin:
         names = list(self._list_buffer)
         self._list_buffer = []
         self._list_buffer_active = False
+        if not self.is_running:
+            # The server ended with the list still open, and this is
+            # its one-second timer. Those players are gone with it.
+            return
         # _sync_players_from_list does the actual diff: any name in
         # `names` that isn't currently tracked is added (with role
         # query queued); any currently-tracked name not in `names`
@@ -409,16 +538,14 @@ class PlayersMixin:
                 if payload and payload not in self._list_buffer:
                     self._list_buffer.append(payload)
                 self._arm_list_buffer_backstop()
-            # If a list_entry arrives without a preceding header (e.g.
-            # we missed the header due to chunked output), we still
-            # treat it as a one-off join hint — the periodic sync will
-            # catch up on the next /list clients.
+            # A row with no list open (its header was missed) is
+            # ignored; the next /list clients catches up.
         elif event == "list":
             # Older inline "Connected players: …" format; some VS
             # builds may still emit this. Bidirectional sync, just
             # like the multi-line path.
             self._flush_list_buffer()
-            if not payload or payload.lower() in ("none", "no one", "-"):
+            if not payload or payload.lower() in LIST_EMPTY_WORDS:
                 self._sync_players_from_list([])
             else:
                 names = split_client_list(payload)
@@ -431,9 +558,60 @@ class PlayersMixin:
 
 
     def _sync_players_from_list(self, names: list):
-        new_set = list(dict.fromkeys(names))
-        if new_set == self._players:
-            return
+        listed = list(dict.fromkeys(names))
+        shown, wanted = set(self._players), set(listed)
+        if wanted != shown:
+            # Those already shown keep their places and the new ones go
+            # below. The order of the list itself says nothing: a
+            # player who is still loading is listed before the others,
+            # and the same players in another order are not a change.
+            self._replace_player_list(
+                [p for p in self._players if p in wanted]
+                + [n for n in listed if n not in shown])
+        # Ask about every listed player whose role is not known from
+        # the server: one first seen in the list (already online when
+        # VSSM attached, or whose join line was missed), one whose
+        # earlier lookup got no answer that could be used, and one
+        # whose role is only what a menu command asked for. A player
+        # who has only just joined is asked about by _add_player,
+        # after its usual delay.
+        for name in self._players:
+            if (name in self._player_roles
+                    and name not in self._unconfirmed_roles):
+                continue
+            if (name in self._role_lookup_due
+                    or self._role_lookups.pending(name)):
+                continue
+            if self._role_retry_is_due(name):
+                self._role_lookups.request(name)
+
+
+    # After this many lookups in a row without a usable answer, the
+    # longest run of player lists that passes before the next one.
+    _ROLE_RETRY_MAX_SKIP = 15
+
+    def _role_retry_is_due(self, name) -> bool:
+        """Count one player list at which `name` has no role from the
+        server, and say whether to ask again at this one.
+
+        The first two lists ask. After that the gap doubles each time
+        (1, 3, 7, then 15 lists): a player the server cannot answer
+        for (see _track_player_roles) would otherwise be asked about
+        at every list for as long as they are online, each time with
+        two more lines in the console. The count starts over when a
+        role is recorded or dropped, and when the player leaves.
+        """
+        tries, skip = self._role_retries.get(name, (0, 0))
+        if skip:
+            self._role_retries[name] = (tries, skip - 1)
+            return False
+        tries += 1
+        self._role_retries[name] = (
+            tries, min(2 ** (tries - 1) - 1, self._ROLE_RETRY_MAX_SKIP))
+        return True
+
+
+    def _replace_player_list(self, new_set: list):
         # Diff against the current list to feed implicit join/leave
         # events to the timer engine. Without this, /list clients
         # responses (which is how we detect players who were already
@@ -445,6 +623,7 @@ class PlayersMixin:
             self._player_timers.record_join(joined)
         for left in before - after:
             self._player_timers.record_leave(left)
+            self._drop_player_state(left)
         if before != after:
             self._persist_player_totals()
         self._players = new_set
@@ -452,15 +631,110 @@ class PlayersMixin:
 
 
     def _add_player(self, name: str):
-        if name in self._players:
+        # The name ends up in console commands (/player NAME role, and
+        # kick, ban and OP from the player menu), so it must be a name.
+        if not is_player_name(name):
             return
-        self._players.append(name)
-        self._player_timers.record_join(name)
-        self._rerender_players()
+        if name in self._players:
+            # A join line for someone still listed: their leave line
+            # was not read (it is translated on a server that is not
+            # set to English), or they joined again and the server
+            # dropped the earlier connection. The role held is from
+            # before, so it is looked up afresh.
+            self._forget_player_role(name)
+        else:
+            self._players.append(name)
+            self._player_timers.record_join(name)
+            self._rerender_players()
+        self._schedule_first_lookup(name)
+
+
+    def _schedule_first_lookup(self, name: str):
+        """Ask for `name`'s role two seconds after their join line. A
+        new join line starts the two seconds over."""
+        self._cancel_first_lookup(name)
         def _fire(n=name):
-            if self._send_internal_command(f"/player {n} role"):
-                self._pending_role_query.append(n)
-        self.after(2000, _fire)
+            self._role_lookup_due.pop(n, None)
+            # A second check: a player who leaves has this timer
+            # cancelled (_drop_player_state).
+            if n in self._players:
+                self._role_lookups.request(n)
+        self._role_lookup_due[name] = self.after(2000, _fire)
+
+
+    def _cancel_first_lookup(self, name: str):
+        job = self._role_lookup_due.pop(name, None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+
+
+    def _drop_player_state(self, name: str):
+        """Forget what is held about a player who is no longer listed:
+        their role, and the lookups waiting or due for them."""
+        self._operators.discard(name)
+        self._player_roles.pop(name, None)
+        self._unconfirmed_roles.discard(name)
+        self._role_retries.pop(name, None)
+        self._role_lookups.forget(name)
+        self._cancel_first_lookup(name)
+
+
+    def _init_player_tracking(self):
+        """Set up what player tracking keeps. The window calls this
+        once when it is built, and so does the stand-in host of the
+        tests, so that both start from the same state."""
+        self._players: list = []
+        self._operators: set = set()
+        # player_name -> role string
+        self._player_roles: dict = {}
+        # Players whose role here is what a menu command asked for,
+        # not yet the server's own answer.
+        self._unconfirmed_roles: set = set()
+        # player_name -> (lookups without a usable answer, player lists
+        # to let pass before the next); see _role_retry_is_due.
+        self._role_retries: dict = {}
+        # Asks the server for roles and matches each reply to its
+        # player (the reply itself carries no name).
+        self._role_lookups = RoleLookups(
+            send=self._send_internal_command,
+            call_later=lambda secs, fn: self.after(int(secs * 1000), fn))
+        # Multi-line /list clients buffer (see _flush_list_buffer)
+        self._list_buffer: list = []
+        self._list_buffer_active: bool = False
+        self._list_buffer_job_id = None
+        # Players whose first role lookup is still to go out, a moment
+        # after their join line: player_name -> the timer's id (see
+        # _schedule_first_lookup).
+        self._role_lookup_due: dict = {}
+        # player_name -> the role label on that player's row.
+        self._player_role_labels: dict = {}
+
+
+    def _reset_player_tracking(self):
+        """The server stopped, or its process ended: nobody is online,
+        and nothing read from that run may reach the next one. That
+        includes a player list that was still open and the timers
+        started for players who had just joined."""
+        if self._list_buffer_job_id is not None:
+            try:
+                self.after_cancel(self._list_buffer_job_id)
+            except Exception:
+                pass
+            self._list_buffer_job_id = None
+        self._list_buffer = []
+        self._list_buffer_active = False
+        for name in list(self._role_lookup_due):
+            self._cancel_first_lookup(name)
+        self._players = []
+        self._operators.clear()
+        self._player_roles.clear()
+        self._unconfirmed_roles.clear()
+        self._role_retries.clear()
+        self._role_lookups.clear()
+        self._rerender_players()
 
 
     def _remove_player(self, name: str):
@@ -473,8 +747,7 @@ class PlayersMixin:
         # in the totals dict and a crash before the next 60s flush
         # would erase it).
         self._persist_player_totals()
-        self._operators.discard(name)
-        self._player_roles.pop(name, None)
+        self._drop_player_state(name)
         self._rerender_players()
 
 
@@ -483,6 +756,7 @@ class PlayersMixin:
         # refs so entries for players who left don't accumulate forever
         # (_render_player_row re-registers the current players below).
         self._player_timer_labels.clear()
+        self._player_role_labels.clear()
         for child in list(self.player_list_frame.winfo_children()):
             child.destroy()
         if not self._players:

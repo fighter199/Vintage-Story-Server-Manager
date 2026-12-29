@@ -18,13 +18,14 @@ from tkinter import messagebox
 from typing import Callable
 
 # ── Local packages ─────────────────────────────────────────────────────
-from core.constants import (APP_VERSION, LOG, SERVER_LOG,
-                              OPERATOR_ROLES)
-from core.parsers import (classify_line, parse_role_response, parse_chat_message, strip_log_prefix)
+from core.constants import (APP_VERSION, LOG, SERVER_LOG)
+from core.parsers import (classify_line, is_chat_line, parse_chat_message,
+                          strip_log_prefix)
 from mods.checks import check_mods, scan_mods_folder
 from core.crash_report import (build_report, find_game_crash_logs, summarize,
                                write_report)
 from core.processes import (default_data_path)
+from core.server_launch import forged_lines_warning, popen_kwargs
 from core.utils import (is_port_free, find_vs_port)
 from ui.theme import (Theme)
 from core.chat_log import (parse_chat_with_group,
@@ -32,6 +33,20 @@ from core.chat_log import (parse_chat_with_group,
 
 
 class ServerMixin:
+
+    # The warning that the last server start printed, if it printed one
+    # (see _launch_server_process).
+    _start_warning = None
+
+    # The reader thread of the last run that was started (see
+    # _retire_output_queue).
+    _output_reader = None
+
+    # The time limit of the wait for that thread when a stop is
+    # finalized, so that it can hand over the server's last lines: one
+    # queue tick. (The call takes longer than its limit while other
+    # Python threads keep the interpreter busy.)
+    OUTPUT_TAIL_WAIT_SECS = 0.1
 
     # ------------------------------------------------------------------
     # Server control
@@ -166,30 +181,9 @@ class ServerMixin:
             self.append_console(
                 f"WARNING: Port {port} is already in use. Server may fail to bind.",
                 "warn")
-        # On Windows, VintagestoryServer.exe inherits the parent's
-        # console by default. When VS detects an attached console it
-        # reads commands from there directly, *not* from our piped
-        # stdin — so /stop, /list, etc. silently disappear into the
-        # void. We work around it by detaching the child into its own
-        # process group AND suppressing the per-child console window;
-        # with no console attached, VS falls back to reading stdin,
-        # which is exactly the pipe we own.
-        popen_kwargs = dict(
-            cwd=server_dir,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-        )
-        if sys.platform.startswith("win"):
-            # CREATE_NEW_PROCESS_GROUP (0x00000200) detaches from our
-            #   console group so Ctrl+C in our window can't propagate
-            #   and instakill the server.
-            # CREATE_NO_WINDOW (0x08000000) suppresses the child's
-            #   console; its stdout/stderr is already piped to us.
-            popen_kwargs["creationflags"] = 0x00000200 | 0x08000000
         try:
-            self.server_process = subprocess.Popen([exe], **popen_kwargs)
+            self.server_process = subprocess.Popen(
+                [exe], **popen_kwargs(exe, server_dir))
         except Exception as e:
             self._notify(f"Failed to start: {e}", level="error")
             self.append_console(f"Start failed: {e}", "error")
@@ -201,6 +195,18 @@ class ServerMixin:
         self._set_status("ONLINE", dot="online")
         self.append_console(f"Server started: {exe}", "success")
         LOG.info("Server started: %s", exe)
+        # Where the way the server was started does not stop a player
+        # from forging server lines (a Thai system, or a script as the
+        # server program), say so.
+        self._start_warning = None
+        try:
+            warning = forged_lines_warning(exe)
+            if warning:
+                self._start_warning = warning
+                self.append_console(warning, "warn")
+                LOG.warning("%s", warning)
+        except Exception:
+            LOG.exception("forged-lines check failed")
         # Arm the autorun scheduler at server-start time so all
         # interval deadlines are anchored to a fresh wall clock.
         try:
@@ -208,13 +214,20 @@ class ServerMixin:
         except Exception:
             LOG.exception("autorun scheduler start failed")
         self._discord_on_server_start()
-        # Fresh queue per run — a stale end-of-stream marker left over
-        # from the previous run's reader thread must never be misread
-        # as THIS process exiting (see _read_output).
-        self.output_queue = queue.Queue()
-        reader = threading.Thread(target=self._read_output, daemon=True)
+        # Each run owns its output queue. Its reader thread and its
+        # queue tick are handed that queue and use no other. So the
+        # end-of-stream marker of an earlier run is never misread as
+        # THIS process exiting, and the tick of an earlier run ends by
+        # itself (see _read_output, _process_queue and
+        # _retire_output_queue).
+        run_queue = queue.Queue()
+        self.output_queue = run_queue
+        reader = threading.Thread(target=self._read_output,
+                                  args=(self.server_process, run_queue),
+                                  daemon=True)
+        self._output_reader = reader
         reader.start()
-        self.after(100, self._process_queue)
+        self.after(100, self._process_queue, run_queue)
         self._schedule_autosave()
         self._apply_cron_schedule()
 
@@ -305,9 +318,18 @@ class ServerMixin:
     # We can detect the lock cheaply: try to open the file in r+b mode
     # (read+write, no truncation, no append). Windows refuses with
     # PermissionError if any other process holds an exclusive handle,
-    # which is exactly the failure mode we want to wait out. Stray
-    # -journal / -wal sidecar files also indicate SQLite recovery
-    # may be needed and are treated as "not ready yet".
+    # which is exactly the failure mode we want to wait out.
+    #
+    # SQLite's files beside the savegame (-journal, -wal, -shm) are
+    # there for as long as a program has it open, and a server that
+    # closes it takes them away. One that was killed, or that crashed
+    # hard, leaves them, and nothing takes them away again but the
+    # next server that opens the savegame, which repairs it from them.
+    # So they are waited for only while they may still be in use:
+    # until they are gone, or until nothing has written to them or to
+    # the savegame for REST_SECS. (Waiting for them to go away, as
+    # this did before, meant that auto-restart after such an end never
+    # started the server again.)
     #
     # The wait is bounded: after WAIT_CAP_SECS we surface a clear
     # error and DO NOT launch the server, instead of blindly retrying
@@ -373,12 +395,34 @@ class ServerMixin:
         return locked, sidecars
 
 
+    def _savegame_files_state(self) -> tuple:
+        """The size and the time of last change of every savegame file
+        and of SQLite's files beside it. Two looks that give the same
+        answer mean that nothing wrote to them in between."""
+        state = []
+        for db in self._savegame_db_files():
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                try:
+                    found = os.stat(db + suffix)
+                except OSError:
+                    continue
+                state.append((db + suffix, found.st_size, found.st_mtime_ns))
+        return tuple(sorted(state))
+
+
     def _wait_for_savegame_unlocked_then(self, then_call, *,
                                           context: str = "restart",
                                           attempts: int = 0,
-                                          started: float = 0.0) -> None:
+                                          started: float = 0.0,
+                                          resting: tuple = ()) -> None:
         """Poll the savegame .vcdbs file every 500 ms; once it's
-        writable AND has no stray sidecar files, call `then_call()`.
+        writable AND nothing beside it is still in use, call
+        `then_call()`.
+
+        SQLite's files beside the savegame count as no longer in use
+        when they are gone, or when nothing has written to them or to
+        the savegame for REST_SECS: then the last run left them (see
+        the comment above _savegame_db_files).
 
         Bounded at WAIT_CAP_SECS so we never hang forever. If the
         cap is hit, we surface a notification + log line and DO NOT
@@ -387,13 +431,30 @@ class ServerMixin:
         error).
         """
         WAIT_CAP_SECS = 60
+        REST_SECS = 3
         POLL_MS = 500
+        now = time.time()
         if started <= 0:
-            started = time.time()
+            started = now
         locked, sidecars = self._savegame_lock_status()
-        if not locked and not sidecars:
-            if attempts > 0:
-                waited_ms = int((time.time() - started) * 1000)
+        # `resting`: what the files looked like, and since when they
+        # have looked like that.
+        state = self._savegame_files_state()
+        if not resting or resting[0] != state:
+            resting = (state, now)
+        left_by_the_last_run = bool(sidecars) and now - resting[1] >= REST_SECS
+        names = ", ".join(os.path.basename(p) for p in sidecars)
+        if not locked and (not sidecars or left_by_the_last_run):
+            if left_by_the_last_run:
+                self.append_console(
+                    f"Nothing has written to the savegame for {REST_SECS}s "
+                    f"— proceeding with {context}. The server repairs it "
+                    f"as it starts.", "system")
+                LOG.info("savegame not closed by the last run (%s), at rest "
+                         "for %ds: going on with %s",
+                         names, REST_SECS, context)
+            elif attempts > 0:
+                waited_ms = int((now - started) * 1000)
                 self.append_console(
                     f"Savegame lock cleared after {waited_ms} ms — "
                     f"proceeding with {context}.",
@@ -405,7 +466,7 @@ class ServerMixin:
             except Exception:
                 LOG.exception("post-lock-wait callback failed (%s)", context)
             return
-        elapsed = time.time() - started
+        elapsed = now - started
         if elapsed >= WAIT_CAP_SECS:
             # Don't relaunch into a guaranteed crash. Surface the
             # exact files still locked so the user knows what to
@@ -414,9 +475,8 @@ class ServerMixin:
             if locked:
                 blockers.append("locked: " + ", ".join(
                     os.path.basename(p) for p in locked))
-            if sidecars:
-                blockers.append("sidecars: " + ", ".join(
-                    os.path.basename(p) for p in sidecars))
+            if sidecars and not left_by_the_last_run:
+                blockers.append("still written to: " + names)
             detail = "; ".join(blockers) if blockers else "unknown"
             msg = (f"Savegame still locked after {WAIT_CAP_SECS}s — "
                    f"{context} aborted ({detail}). Check for a "
@@ -432,14 +492,21 @@ class ServerMixin:
         # Log progress on the first poll only — periodic polling
         # logs would spam the console for slow-clearing locks.
         if attempts == 0:
-            self.append_console(
-                f"Waiting for savegame lock to clear before {context}…",
-                "system")
+            if sidecars and not locked:
+                self.append_console(
+                    f"The last run did not close the savegame ({names}). "
+                    f"Checking that nothing still writes to it before "
+                    f"{context}…", "system")
+            else:
+                self.append_console(
+                    f"Waiting for savegame lock to clear before {context}…",
+                    "system")
         self.after(POLL_MS, lambda: self._wait_for_savegame_unlocked_then(
             then_call,
             context=context,
             attempts=attempts + 1,
-            started=started))
+            started=started,
+            resting=resting))
 
 
     def _force_kill_and_finalize(self, proc):
@@ -450,7 +517,51 @@ class ServerMixin:
         self._finalize_stop()
 
 
+    def _retire_output_queue(self):
+        """The run that was asked to stop is over (see _finalize_stop):
+        handle what its reader thread has queued, the way the queue
+        tick would have, then take the queue out of use.
+
+        Two timers see the process end, in either order: the exit poll
+        of stop_server and the queue tick. When the poll is first, the
+        run's last lines and its end-of-stream marker can still be in
+        the queue, with one tick waiting. They are read here, while the
+        window still holds this run, and the marker is dropped: it is
+        the end that was asked for. From then on the queue is no longer
+        the window's. The waiting tick ends without reading anything
+        (_process_queue), and what the reader thread queues later, the
+        marker included, is never read. Left to that tick, the marker
+        was handled as a crash of a server that had just been stopped.
+
+        The marker is dropped as well when the server had ended by
+        itself and the tick had not read that yet when the stop was
+        asked for: that run is recorded as a stop, with no crash report.
+
+        The reader thread can be a few lines behind the process. It
+        ends by itself once the process is gone, so it is waited for
+        first, with OUTPUT_TAIL_WAIT_SECS as the limit: it does not end
+        while another process holds the server's output pipe.
+        """
+        run_queue = getattr(self, "output_queue", None)
+        if run_queue is None:
+            return
+        reader = self._output_reader
+        try:
+            if reader is not None and reader.is_alive():
+                reader.join(self.OUTPUT_TAIL_WAIT_SECS)
+        except Exception:
+            LOG.exception("waiting for the stopped server's output failed")
+        try:
+            self._handle_queued_output(run_queue)
+        except Exception:
+            LOG.exception("handling the stopped server's last output failed")
+        self.output_queue = queue.Queue()
+
+
     def _finalize_stop(self):
+        # First the server's last lines, while this is still the run
+        # that is stopping. Nothing of it is read after this call.
+        self._retire_output_queue()
         self._shutdown_in_progress = False
         self.is_running = False
         self.start_time = None
@@ -464,11 +575,7 @@ class ServerMixin:
             self._persist_player_totals()
         except Exception:
             LOG.exception("player timer flush on stop failed")
-        self._players = []
-        self._rerender_players()
-        self._operators.clear()
-        self._pending_role_query.clear()
-        self._player_roles.clear()
+        self._reset_player_tracking()
         self.server_process = None
         self._psutil_proc = None
         self.cancel_autosave_job()
@@ -594,13 +701,16 @@ class ServerMixin:
     # ------------------------------------------------------------------
     # Output handling
     # ------------------------------------------------------------------
-    def _read_output(self):
-        proc = self.server_process
-        # Capture the queue for THIS run — start_server swaps in a fresh
-        # queue per launch, so a lingering reader from a previous run can
-        # never inject its end-of-stream marker (None) into the new run
-        # and trigger spurious crash detection.
-        q = self.output_queue
+    def _read_output(self, proc=None, run_queue=None):
+        # The process and the queue of THIS run, as _launch_server_process
+        # hands them over (called with neither: the window's own, as they
+        # are now). Every launch makes a fresh queue and a finalized stop
+        # retires the old one, so a lingering reader from a previous run
+        # can never inject its end-of-stream marker (None) into the new
+        # run and trigger spurious crash detection.
+        if proc is None:
+            proc = self.server_process
+        q = self.output_queue if run_queue is None else run_queue
         try:
             stdout = proc.stdout
             while True:
@@ -617,32 +727,55 @@ class ServerMixin:
         q.put(None)
 
 
-    def _process_queue(self):
+    def _handle_queued_output(self, run_queue) -> bool:
+        """Handle what is in `run_queue` now, in the order the reader
+        thread queued it. True when the end-of-stream marker was
+        reached: the reader thread queues nothing after it.
+
+        The read ends as soon as the queue is no longer the window's.
+        Nothing a line makes the window do today finalizes a stop. If
+        the handling of a line ever does, the rest of that run is left
+        unread like everything else of a run that is over (see
+        _retire_output_queue), its end-of-stream marker included."""
         try:
-            try:
-                while True:
-                    item = self.output_queue.get_nowait()
-                    if item is None:
-                        self._on_process_exit_unexpected()
-                        return
-                    if (isinstance(item, tuple) and len(item) == 3
-                            and item[0] == "__system__"):
-                        _, msg, tag = item
-                        try:
-                            self.append_console(msg, tag)
-                        except Exception:
-                            LOG.exception("system msg append failed")
-                        continue
+            while run_queue is self.output_queue:
+                item = run_queue.get_nowait()
+                if item is None:
+                    return True
+                if (isinstance(item, tuple) and len(item) == 3
+                        and item[0] == "__system__"):
+                    _, msg, tag = item
                     try:
-                        self._handle_server_line(item)
+                        self.append_console(msg, tag)
                     except Exception:
-                        LOG.exception("handler failed on: %r", item)
-            except queue.Empty:
-                pass
+                        LOG.exception("system msg append failed")
+                    continue
+                try:
+                    self._handle_server_line(item)
+                except Exception:
+                    LOG.exception("handler failed on: %r", item)
+        except queue.Empty:
+            pass
+        return False
+
+
+    def _process_queue(self, run_queue):
+        """The queue tick of one run: every 100 ms for as long as that
+        run is on and its queue is the window's."""
+        if run_queue is not self.output_queue:
+            # The run this tick belongs to is over: its stop was
+            # finalized and its queue retired (_retire_output_queue).
+            # Nothing of it is read any more, its end-of-stream marker
+            # least of all, and the tick is not set again.
+            return
+        try:
+            if self._handle_queued_output(run_queue):
+                self._on_process_exit_unexpected()
+                return
         except Exception:
             LOG.exception("_process_queue outer")
         if self.is_running:
-            self.after(100, self._process_queue)
+            self.after(100, self._process_queue, run_queue)
 
 
     def _handle_server_line(self, raw: str):
@@ -660,24 +793,31 @@ class ServerMixin:
             self.append_console(stripped, tag)
         except Exception:
             LOG.exception("append_console failed on: %r", stripped)
+        # From the line's own leading tag. A chat line is only ever
+        # chat: the event and role parsers below return nothing for it,
+        # whatever its text says. (Chat is not the only place a
+        # player's own words can turn up; see the note above the event
+        # patterns in core/parsers.py.)
+        try:
+            is_chat = is_chat_line(stripped)
+        except Exception:
+            LOG.exception("is_chat_line failed on: %r", stripped)
+            is_chat = False
+        # Roles before player events: a line that ends a player list
+        # makes the list send lookups for the players found in it, and
+        # a role reply must be matched against the lookups that were
+        # out before it arrived, not those it has just caused.
+        try:
+            self._track_player_roles(stripped)
+        except Exception:
+            LOG.exception("_track_player_roles failed on: %r", stripped)
         try:
             self._parse_player_event(stripped)
         except Exception:
             LOG.exception("_parse_player_event failed on: %r", stripped)
-        try:
-            role = parse_role_response(stripped)
-            if role and self._pending_role_query:
-                who = self._pending_role_query.popleft()
-                self._player_roles[who] = role
-                if role in OPERATOR_ROLES:
-                    self._operators.add(who)
-                else:
-                    self._operators.discard(who)
-        except Exception:
-            LOG.exception("parse_role_response failed on: %r", stripped)
         # NEW: custom chat command dispatch
         try:
-            if tag == "chat":
+            if is_chat:
                 player, message = parse_chat_message(stripped)
                 if player and message:
                     role = self._player_roles.get(player, "suplayer")
@@ -695,7 +835,7 @@ class ServerMixin:
         # group ID; the older parse_chat_message above is kept because
         # it handles the angle-bracket form for custom-command dispatch.
         try:
-            if tag == "chat":
+            if is_chat:
                 gid, p, m = parse_chat_with_group(
                     raw, strip_fn=strip_log_prefix)
                 if gid is not None and p and self._chat_log_tab is not None:
@@ -753,11 +893,7 @@ class ServerMixin:
         self.append_console("Server process exited.", "warn")
         self._write_crash_report(started, proc)
         self._record_crash()
-        self._players = []
-        self._rerender_players()
-        self._operators.clear()
-        self._pending_role_query.clear()
-        self._player_roles.clear()
+        self._reset_player_tracking()
         self.server_process = None
         self._psutil_proc = None
         self._discord_on_server_stop("crash")
@@ -806,8 +942,11 @@ class ServerMixin:
         except Exception:
             LOG.exception("writing the crash report failed")
             return None
+        # Lines of VSSM's own that say nothing about why the server
+        # ended. With no line from the server, the last line counts.
+        own = ("Server process exited.", self._start_warning)
         cause = summarize([t for _ts, t, _tag in self.all_output_lines
-                           if t != "Server process exited."])
+                           if t not in own])
         code = f" (exit code {exit_code})" if exit_code is not None else ""
         self.append_console(f"Crash report saved{code}: {path}", "error")
         if cause:
@@ -846,6 +985,12 @@ class ServerMixin:
             LOG.warning("_send_internal_command: stdin closed (cmd=%r)", cmd)
             return False
         line_ending = b"\r\n" if sys.platform.startswith("win") else b"\n"
+        # UTF-8 because the server decodes its input as UTF-8 itself,
+        # whatever the system's code page is. Never a Windows code page
+        # ("mbcs", "oem") with errors="replace": that puts the nearest
+        # character in place of one the page lacks, and in some pages
+        # the nearest thing to a character a player can type is a line
+        # break, which would end the command and start another.
         payload = cmd.encode("utf-8", errors="replace") + line_ending
         try:
             # Serialise writes — multiple threads can land here

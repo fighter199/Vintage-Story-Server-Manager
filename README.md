@@ -6,7 +6,7 @@ Tkinter, styled as an amber CRT terminal, with zero required
 dependencies — download, point it at `VintagestoryServer.exe`, press
 **▶ Start**.
 
-Current version: **3.8.1**
+Current version: **3.8.2**
 
 ## Feature highlights
 
@@ -126,6 +126,10 @@ VSSM5/
 │   │                       background worker, public-IP lookup
 │   ├── map_render.py       savegame → PNG (world_db renderer, no Tk)
 │   ├── player_timers.py    PlayerTimers — session + lifetime playtime
+│   ├── role_lookup.py      RoleLookups — asks for player roles, matches each reply
+│   │                       to its player
+│   ├── server_launch.py    how the server process is started on each system,
+│   │                       and the code page check at each start
 │   ├── profiles.py         create/rename/delete/switch profiles
 │   ├── settings_transfer.py  settings export/import bundles
 │   ├── crash_report.py     crash report files for unexpected exits
@@ -240,6 +244,10 @@ destructive"* box is ticked — checked at validation **and** dispatch
 time. The tab includes a live trigger tester, a recent-triggers audit
 panel, and JSON import/export (imports are validated rule-by-rule and
 refuse settings dumps).
+
+Allowed roles are a convenience, not a security boundary: a client can
+send text that VSSM reads as a line from the server. Do not put a
+command behind a role if it would do harm in the wrong hands.
 
 Rule schema:
 
@@ -581,7 +589,7 @@ engine, autorun scheduler, player timers, settings migration, chat-log
 store, backup manager (family pruning, reason prefixes), backup/restore
 zip round-trips, profiles, savegame reading and chunk deletion, the
 Discord poster (webhook client, scheduler, worker, savegame → PNG map
-rendering), and utility helpers — 628 tests at the time of writing.
+rendering), and utility helpers — 1121 tests at the time of writing.
 
 ```bash
 python run_tests.py            # stdlib-only runner (+ optional ruff/pyflakes lint)
@@ -611,6 +619,29 @@ path or missing prerequisite, `2` snippet mismatch (nothing written),
 containing `VSSM.py`.
 
 ## Recent changes
+
+### v3.8.2 (December 2026)
+
+- **A normal stop is no longer handled as a crash** — about one stop in
+  ten was: it wrote a crash report and, with auto-restart on, brought
+  the server back by itself.
+- **Auto-restart after a hard crash works** — a server that was killed
+  or crashed without closing its savegame leaves two files beside it
+  (`-wal`, `-shm`). VSSM waited a minute for them to go away, which
+  they never do, and then gave up. It now starts the server again once
+  nothing has written to the savegame for 3 seconds. The same applies
+  to a restart where the server had to be killed.
+- **Chat can't pass as server events** — a player's chat text is no
+  longer read as a join, a leave, a player list or a role reply, and
+  each role reply is matched to the right player.
+- **Roles stay current** — OP and de-OP from the player menu now apply
+  to role-gated custom commands at once, not after a rejoin.
+- **Windows server start** — the server program now starts without a
+  hidden console, which closes a way to fake lines in its output. If
+  you start the server through a `.bat` or `.cmd` file, VSSM warns that
+  this protection doesn't apply; point it at the `.exe` instead.
+- Allowed roles on custom commands remain a convenience, not a security
+  boundary.
 
 ### v3.8.1 (October 2026)
 

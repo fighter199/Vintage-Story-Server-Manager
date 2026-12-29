@@ -318,12 +318,9 @@ class ServerManagerApp(HeaderMixin, ConsoleMixin, PlayersMixin, ServerMixin, Bac
         # fresh instance every tick would report 0.0 forever.
         self._psutil_proc          = None
 
-        # Players
-        self._players: list        = []
-        self._operators: set       = set()
-        self._pending_role_query: deque = deque()
-        # role cache: player_name -> role string
-        self._player_roles: dict   = {}
+        # Players: who is online, their roles, the role lookups and the
+        # /list clients buffer (see PlayersMixin._init_player_tracking).
+        self._init_player_tracking()
 
         # Chat-log store: per-group history + user-named groups.
         # Loads from chat_log_<profile>.json on construction; saves
@@ -333,11 +330,6 @@ class ServerManagerApp(HeaderMixin, ConsoleMixin, PlayersMixin, ServerMixin, Bac
             save_history=self._chat_log_save,
         )
         self._chat_log_tab: "ChatLogTab | None" = None
-
-        # Multi-line /list clients buffer (see _flush_list_buffer)
-        self._list_buffer:        list = []
-        self._list_buffer_active: bool = False
-        self._list_buffer_job_id       = None
 
         # Player timer engine — session + lifetime playtime tracking.
         # Lazy-resolves the totals dict on every read so it always
