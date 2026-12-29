@@ -126,6 +126,10 @@ VSSM5/
 │   │                       background worker, public-IP lookup
 │   ├── map_render.py       savegame → PNG (world_db renderer, no Tk)
 │   ├── player_timers.py    PlayerTimers — session + lifetime playtime
+│   ├── role_lookup.py      RoleLookups — asks for player roles, matches each reply
+│   │                       to its player
+│   ├── server_launch.py    how the server process is started on each system,
+│   │                       and the code page check at each start
 │   ├── profiles.py         create/rename/delete/switch profiles
 │   ├── settings_transfer.py  settings export/import bundles
 │   ├── crash_report.py     crash report files for unexpected exits
@@ -240,6 +244,10 @@ destructive"* box is ticked — checked at validation **and** dispatch
 time. The tab includes a live trigger tester, a recent-triggers audit
 panel, and JSON import/export (imports are validated rule-by-rule and
 refuse settings dumps).
+
+Allowed roles are a convenience, not a security boundary: a client can
+send text that VSSM reads as a line from the server. Do not put a
+command behind a role if it would do harm in the wrong hands.
 
 Rule schema:
 
@@ -581,7 +589,7 @@ engine, autorun scheduler, player timers, settings migration, chat-log
 store, backup manager (family pruning, reason prefixes), backup/restore
 zip round-trips, profiles, savegame reading and chunk deletion, the
 Discord poster (webhook client, scheduler, worker, savegame → PNG map
-rendering), and utility helpers — 628 tests at the time of writing.
+rendering), and utility helpers — 1057 tests at the time of writing.
 
 ```bash
 python run_tests.py            # stdlib-only runner (+ optional ruff/pyflakes lint)

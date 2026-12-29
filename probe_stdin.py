@@ -1,10 +1,11 @@
 """
 probe_stdin.py — Diagnose why VS server isn't accepting commands from VSSM.
 
-This is a self-contained probe that launches VintagestoryServer.exe the
-same way VSSM does, sends a few harmless commands, and reports exactly
-what the server does (or doesn't do) in response. Run from a terminal
-on the same Windows box where VSSM lives.
+This probe launches VintagestoryServer.exe the same way VSSM does (with
+VSSM's own start arguments, from core/server_launch.py), sends a few
+commands, and reports exactly what the server does (or doesn't
+do) in response. Run from a terminal on the same Windows box where VSSM
+lives, with this file left where it is, beside VSSM's core folder.
 
 Usage (from anywhere):
     python probe_stdin.py "C:\\path\\to\\VintagestoryServer.exe"
@@ -15,7 +16,19 @@ What it tells you:
     - whether it acknowledges /stop
     - what its stdout actually emits (writes a probe.log next to this script)
 
-Stops the server on its own at the end (or kills it if /stop is ignored).
+Sends /stop at the end, and ends the process it started by force if
+that is ignored. Give it the server's own program file: for a .bat or
+.cmd file that process is cmd.exe, and the server below it would be
+left running without a window, to be ended in Task Manager.
+
+Use a world you can afford to lose. By the code of the server (1.22.2,
+read, not tried) a command that ends in a bare line feed makes the
+Windows server stop reading commands. The first test and the /stop at
+the end both send one. So on Windows this probe is expected to report
+"NO server response" and to end the server by force. That result says
+nothing about VSSM, which ends each command with a carriage return and
+a line feed. Until the probe's tests are changed, test through VSSM
+itself.
 """
 import os
 import subprocess
@@ -23,6 +36,8 @@ import sys
 import time
 import threading
 import queue
+
+from core.server_launch import popen_kwargs
 
 
 def main():
@@ -51,21 +66,10 @@ def main():
     say(f"CWD:    {server_dir}")
     say("=" * 70)
 
-    # Launch with the SAME flags VSSM currently uses.
-    popen_kwargs = dict(
-        cwd=server_dir,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        bufsize=0,
-    )
-    if sys.platform.startswith("win"):
-        # Match the patched VSSM behaviour.
-        popen_kwargs["creationflags"] = 0x00000200 | 0x08000000
-
     say("Launching server …")
     t_launch = time.time()
-    proc = subprocess.Popen([exe], **popen_kwargs)
+    # The same arguments as VSSM's own start (host/server.py).
+    proc = subprocess.Popen([exe], **popen_kwargs(exe, server_dir))
     say(f"PID = {proc.pid}")
 
     # Reader thread, drains stdout to a queue

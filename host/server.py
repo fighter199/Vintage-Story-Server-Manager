@@ -18,13 +18,14 @@ from tkinter import messagebox
 from typing import Callable
 
 # ── Local packages ─────────────────────────────────────────────────────
-from core.constants import (APP_VERSION, LOG, SERVER_LOG,
-                              OPERATOR_ROLES)
-from core.parsers import (classify_line, parse_role_response, parse_chat_message, strip_log_prefix)
+from core.constants import (APP_VERSION, LOG, SERVER_LOG)
+from core.parsers import (classify_line, is_chat_line, parse_chat_message,
+                          strip_log_prefix)
 from mods.checks import check_mods, scan_mods_folder
 from core.crash_report import (build_report, find_game_crash_logs, summarize,
                                write_report)
 from core.processes import (default_data_path)
+from core.server_launch import forged_lines_warning, popen_kwargs
 from core.utils import (is_port_free, find_vs_port)
 from ui.theme import (Theme)
 from core.chat_log import (parse_chat_with_group,
@@ -32,6 +33,10 @@ from core.chat_log import (parse_chat_with_group,
 
 
 class ServerMixin:
+
+    # The warning that the last server start printed, if it printed one
+    # (see _launch_server_process).
+    _start_warning = None
 
     # ------------------------------------------------------------------
     # Server control
@@ -166,30 +171,9 @@ class ServerMixin:
             self.append_console(
                 f"WARNING: Port {port} is already in use. Server may fail to bind.",
                 "warn")
-        # On Windows, VintagestoryServer.exe inherits the parent's
-        # console by default. When VS detects an attached console it
-        # reads commands from there directly, *not* from our piped
-        # stdin — so /stop, /list, etc. silently disappear into the
-        # void. We work around it by detaching the child into its own
-        # process group AND suppressing the per-child console window;
-        # with no console attached, VS falls back to reading stdin,
-        # which is exactly the pipe we own.
-        popen_kwargs = dict(
-            cwd=server_dir,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            bufsize=0,
-        )
-        if sys.platform.startswith("win"):
-            # CREATE_NEW_PROCESS_GROUP (0x00000200) detaches from our
-            #   console group so Ctrl+C in our window can't propagate
-            #   and instakill the server.
-            # CREATE_NO_WINDOW (0x08000000) suppresses the child's
-            #   console; its stdout/stderr is already piped to us.
-            popen_kwargs["creationflags"] = 0x00000200 | 0x08000000
         try:
-            self.server_process = subprocess.Popen([exe], **popen_kwargs)
+            self.server_process = subprocess.Popen(
+                [exe], **popen_kwargs(exe, server_dir))
         except Exception as e:
             self._notify(f"Failed to start: {e}", level="error")
             self.append_console(f"Start failed: {e}", "error")
@@ -201,6 +185,18 @@ class ServerMixin:
         self._set_status("ONLINE", dot="online")
         self.append_console(f"Server started: {exe}", "success")
         LOG.info("Server started: %s", exe)
+        # Where the way the server was started does not stop a player
+        # from forging server lines (a Thai system, or a script as the
+        # server program), say so.
+        self._start_warning = None
+        try:
+            warning = forged_lines_warning(exe)
+            if warning:
+                self._start_warning = warning
+                self.append_console(warning, "warn")
+                LOG.warning("%s", warning)
+        except Exception:
+            LOG.exception("forged-lines check failed")
         # Arm the autorun scheduler at server-start time so all
         # interval deadlines are anchored to a fresh wall clock.
         try:
@@ -464,11 +460,7 @@ class ServerMixin:
             self._persist_player_totals()
         except Exception:
             LOG.exception("player timer flush on stop failed")
-        self._players = []
-        self._rerender_players()
-        self._operators.clear()
-        self._pending_role_query.clear()
-        self._player_roles.clear()
+        self._reset_player_tracking()
         self.server_process = None
         self._psutil_proc = None
         self.cancel_autosave_job()
@@ -660,24 +652,31 @@ class ServerMixin:
             self.append_console(stripped, tag)
         except Exception:
             LOG.exception("append_console failed on: %r", stripped)
+        # From the line's own leading tag. A chat line is only ever
+        # chat: the event and role parsers below return nothing for it,
+        # whatever its text says. (Chat is not the only place a
+        # player's own words can turn up; see the note above the event
+        # patterns in core/parsers.py.)
+        try:
+            is_chat = is_chat_line(stripped)
+        except Exception:
+            LOG.exception("is_chat_line failed on: %r", stripped)
+            is_chat = False
+        # Roles before player events: a line that ends a player list
+        # makes the list send lookups for the players found in it, and
+        # a role reply must be matched against the lookups that were
+        # out before it arrived, not those it has just caused.
+        try:
+            self._track_player_roles(stripped)
+        except Exception:
+            LOG.exception("_track_player_roles failed on: %r", stripped)
         try:
             self._parse_player_event(stripped)
         except Exception:
             LOG.exception("_parse_player_event failed on: %r", stripped)
-        try:
-            role = parse_role_response(stripped)
-            if role and self._pending_role_query:
-                who = self._pending_role_query.popleft()
-                self._player_roles[who] = role
-                if role in OPERATOR_ROLES:
-                    self._operators.add(who)
-                else:
-                    self._operators.discard(who)
-        except Exception:
-            LOG.exception("parse_role_response failed on: %r", stripped)
         # NEW: custom chat command dispatch
         try:
-            if tag == "chat":
+            if is_chat:
                 player, message = parse_chat_message(stripped)
                 if player and message:
                     role = self._player_roles.get(player, "suplayer")
@@ -695,7 +694,7 @@ class ServerMixin:
         # group ID; the older parse_chat_message above is kept because
         # it handles the angle-bracket form for custom-command dispatch.
         try:
-            if tag == "chat":
+            if is_chat:
                 gid, p, m = parse_chat_with_group(
                     raw, strip_fn=strip_log_prefix)
                 if gid is not None and p and self._chat_log_tab is not None:
@@ -753,11 +752,7 @@ class ServerMixin:
         self.append_console("Server process exited.", "warn")
         self._write_crash_report(started, proc)
         self._record_crash()
-        self._players = []
-        self._rerender_players()
-        self._operators.clear()
-        self._pending_role_query.clear()
-        self._player_roles.clear()
+        self._reset_player_tracking()
         self.server_process = None
         self._psutil_proc = None
         self._discord_on_server_stop("crash")
@@ -806,8 +801,11 @@ class ServerMixin:
         except Exception:
             LOG.exception("writing the crash report failed")
             return None
+        # Lines of VSSM's own that say nothing about why the server
+        # ended. With no line from the server, the last line counts.
+        own = ("Server process exited.", self._start_warning)
         cause = summarize([t for _ts, t, _tag in self.all_output_lines
-                           if t != "Server process exited."])
+                           if t not in own])
         code = f" (exit code {exit_code})" if exit_code is not None else ""
         self.append_console(f"Crash report saved{code}: {path}", "error")
         if cause:
@@ -846,6 +844,12 @@ class ServerMixin:
             LOG.warning("_send_internal_command: stdin closed (cmd=%r)", cmd)
             return False
         line_ending = b"\r\n" if sys.platform.startswith("win") else b"\n"
+        # UTF-8 because the server decodes its input as UTF-8 itself,
+        # whatever the system's code page is. Never a Windows code page
+        # ("mbcs", "oem") with errors="replace": that puts the nearest
+        # character in place of one the page lacks, and in some pages
+        # the nearest thing to a character a player can type is a line
+        # break, which would end the command and start another.
         payload = cmd.encode("utf-8", errors="replace") + line_ending
         try:
             # Serialise writes — multiple threads can land here

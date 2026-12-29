@@ -4,7 +4,7 @@ core/parsers.py — Pure parsing functions (all unit-testable, no UI deps).
 Covers:
   - Server log-line classification (error / warn / chat / player / etc.)
   - Player join / leave / list event extraction
-  - Role response parsing
+  - Role response and console-command echo parsing
   - JSON5-ish parser (comment + trailing-comma stripping)
   - Cron-style schedule parsing
   - Chat command detection (NEW — for the Custom Commands feature)
@@ -20,7 +20,25 @@ from datetime import datetime, timedelta
 # -----------------------------------------------------------------------
 _RE_LEVEL_ERROR = re.compile(r"\[(?:ERROR|FATAL|EXCEPTION)\]", re.I)
 _RE_LEVEL_WARN  = re.compile(r"\[WARN(?:ING)?\]", re.I)
-_RE_CHAT        = re.compile(r"\[(?:CHAT|Chat)\]|\[Server\s+Chat\]")
+# A line is chat when its own log tag says so, which means the tag is the
+# first thing after the timestamps. Chat text can hold anything a player
+# types, "[Server Chat]" and "[Audit]" included, so a tag found further
+# along a line says nothing about what kind of line it is.
+#
+# re.A on this and on the timestamp and tag patterns below: the start of
+# a line is the server's own, and without it re.I and \s and \d also
+# take letters, blanks and digits outside ASCII ("[\u017ferver Chat]").
+_RE_CHAT_TAG    = re.compile(r"\s*\[(?:Server\s+)?Chat\]\s*", re.I | re.A)
+# The characters a player name can have. Every pattern here and in
+# core/role_lookup.py that reads a name is built from these two, and so
+# is the check made before a name is put into a console command.
+_PLAYER_NAME_CHAR = r"[A-Za-z0-9_\-\.]"
+PLAYER_NAME_PATTERN = _PLAYER_NAME_CHAR + "+"
+_RE_PLAYER_NAME = re.compile(PLAYER_NAME_PATTERN)
+# The longest name the server lets a player have. Not enforced when a
+# name is read; used to tell a name from a player uid, which is longer
+# and can be made of the same characters.
+MAX_PLAYER_NAME_LEN = 16
 # Matches:
 #   "26.4.2026 05:09:02"      — VS server's own timestamp (D.M.YYYY HH:MM:SS)
 #   "12/04/2026 11:23:45"     — slash variant
@@ -30,14 +48,15 @@ _RE_CHAT        = re.compile(r"\[(?:CHAT|Chat)\]|\[Server\s+Chat\]")
 _RE_TIMESTAMP   = re.compile(
     r"^\s*"
     r"(?:\[\d{1,2}:\d{2}:\d{2}\]\s+)?"          # optional [HH:MM:SS] console prefix
-    r"\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\s+\d{1,2}:\d{2}:\d{2}(?:[,.]\d{1,6})?\s*")
+    r"\d{1,4}[./-]\d{1,2}[./-]\d{1,4}\s+\d{1,2}:\d{2}:\d{2}(?:[,.]\d{1,6})?\s*",
+    re.A)
 # Console-only timestamp prefix, used on lines that don't have a full
 # wall-clock date (e.g. the per-player rows of /list clients output).
-_RE_CONSOLE_TIME = re.compile(r"^\s*\[\d{1,2}:\d{2}:\d{2}\]\s+")
+_RE_CONSOLE_TIME = re.compile(r"^\s*\[\d{1,2}:\d{2}:\d{2}\]\s+", re.A)
 _RE_LOG_PREFIX  = re.compile(
     r"^\s*\[(?:Server\s+)?(?:Notification|Event|Warning|Info|Error|Chat|"
     r"Server Event|Debug|Audit)\]\s*",
-    re.I)
+    re.I | re.A)
 
 # Chat line patterns. Vintage Story has two shapes, version-dependent:
 #
@@ -59,14 +78,22 @@ _RE_LOG_PREFIX  = re.compile(
 # `[Server Notification] Game Version: v1.22.0` would parse as player
 # "Version" saying "v1.22.0", because `strip_log_prefix` removes the
 # tag before the regex runs.
+#
+# Both patterns are anchored to the start of what follows the chat tag.
+# That part is written by the server; everything after the name is the
+# player's own text and must never be read as a second sender.
+#
+# Neither ignores case. With re.I a class like [A-Za-z] also takes the
+# few non-ASCII letters that lower-case to an ASCII one (U+212A, the
+# Kelvin sign, is "k"), and a name read here goes into console commands.
 _RE_CHAT_ANGLE = re.compile(
-    r"<([A-Za-z0-9_\-\.]+)>\s*(.*)",
-    re.I,
+    rf"^\s*<({PLAYER_NAME_PATTERN})>\s*(.*)$",
+    re.A,
 )
 _RE_CHAT_COLON = re.compile(
     r"^\s*\d+\s*\|\s*"                         # required "<digits> | " prefix
-    r"([A-Za-z0-9_\-\.]+)\s*:\s*(.*)$",        # name : message
-    re.I,
+    rf"({PLAYER_NAME_PATTERN})\s*:\s*(.*)$",   # name : message
+    re.A,
 )
 
 def strip_log_prefix(line: str) -> str:
@@ -90,13 +117,58 @@ def strip_log_prefix(line: str) -> str:
     return s
 
 
+def _strip_timestamps(line: str) -> str:
+    """Peel the timestamps (up to two can stack) off the start of a line,
+    leaving its log tag in place."""
+    s = line
+    for _ in range(2):
+        s = _RE_TIMESTAMP.sub("", s, count=1)
+        s = _RE_CONSOLE_TIME.sub("", s, count=1)
+    return s
+
+
+def _chat_body(line: str):
+    """Return what follows the chat tag of a chat line, or None when the
+    line is not chat.
+
+    Only the line's own leading tag counts. An untagged line that opens
+    with "<" is the older "<name> text" shape and is chat too.
+    """
+    if not line:
+        return None
+    s = _strip_timestamps(line)
+    m = _RE_CHAT_TAG.match(s)
+    if m:
+        return s[m.end():]
+    if s.lstrip().startswith("<"):
+        return s
+    return None
+
+
+def is_chat_line(line: str) -> bool:
+    """True when the line is a chat message.
+
+    Everything on a chat line after the sender's name is typed by a
+    player, so a chat line is never a join, a leave, a player list, a
+    role reply or a command echo, whatever its text says.
+    """
+    return _chat_body(line) is not None
+
+
+def is_player_name(name) -> bool:
+    """True when `name` is made only of player-name characters. Checked
+    before a name read from the log is put into a console command."""
+    return isinstance(name, str) and bool(_RE_PLAYER_NAME.fullmatch(name))
+
+
 def classify_line(line: str) -> str:
+    # Chat first: a player who types "[ERROR]" has not caused an error.
+    if is_chat_line(line):
+        return "chat"
     if _RE_LEVEL_ERROR.search(line):
         return "error"
     if _RE_LEVEL_WARN.search(line):
         return "warn"
-    if _RE_CHAT.search(line) or line.lstrip().startswith("<"):
-        return "chat"
     low = line.lower()
     if ("exception" in low and ":" in low) or " error:" in low \
             or low.startswith("fatal"):
@@ -132,73 +204,180 @@ def parse_chat_message(line: str):
 
     Returns (player_name: str, message: str) or (None, None).
 
-    The colon form is ONLY recognised when the original line contains
-    a `[Chat]` / `[Server Chat]` tag. Without that gate, ordinary
-    notifications like `[Server Notification] Game Version: v1.22.0`
-    would parse as player "Version" saying "v1.22.0", because the tag
-    is stripped by `strip_log_prefix` before the regex runs.
-    """
-    has_chat_tag = bool(_RE_CHAT.search(line)) or line.lstrip().startswith("<")
-    stripped = strip_log_prefix(line)
+    Only chat lines are read (see `is_chat_line`), so a notification
+    like `[Server Notification] Game Version: v1.22.0` is never taken
+    for player "Version" saying "v1.22.0".
 
-    # Try the angle-bracket form first; safe to attempt regardless of
-    # whether a chat tag was present (the brackets are unambiguous).
-    m = _RE_CHAT_ANGLE.search(stripped)
+    The sender is read from the start of the line only. A message can
+    hold text shaped like another sender ("<Admin> !op me"); it stays
+    part of the message.
+    """
+    body = _chat_body(line)
+    if body is None:
+        return None, None
+    m = _RE_CHAT_COLON.match(body) or _RE_CHAT_ANGLE.match(body)
     if m:
         return m.group(1), (m.group(2) or "").strip()
-
-    # Colon form — only attempt if the line was tagged as chat. This
-    # gate prevents matching arbitrary "Header: value" notification
-    # lines after their `[Server Notification]` tag has been stripped.
-    if has_chat_tag:
-        m = _RE_CHAT_COLON.search(stripped)
-        if m:
-            return m.group(1), (m.group(2) or "").strip()
-
     return None, None
 
 
 # -----------------------------------------------------------------------
 # Player event parsing
 # -----------------------------------------------------------------------
+# Every pattern from here to parse_console_echo covers a WHOLE line
+# (after its timestamps and tag) and reads a name made only of
+# player-name characters. Two things can put a player's own text on a
+# line that is not chat:
+#
+#   - the end of a line, for instance through a custom chat command
+#     that puts their words into /announce, which the server echoes;
+#   - the start of a line: a refused login is logged as
+#     "<name the client sent> fails to join (reason)." before the name
+#     is checked (see _is_refused_login).
+#
+# So a pattern that only looked at how a line starts, or only at how it
+# ends, could be met by text the server did not write. Four patterns
+# do not run to the end of their line:
+#
+#   - "got removed", which is followed by a free-text reason;
+#   - a /list clients row, which is followed by ping and idle time (a
+#     refused login that starts like a row is told from one by its log
+#     tag, which a row does not have: see parse_player_event);
+#   - the inline player list, whose names are checked one by one
+#     afterwards (_inline_list_names);
+#   - the start of a role reply (_RE_ROLE_REPLY_START), which is only
+#     ever tried on a line the server wrote whole (_server_text).
+#
+# re.A keeps the patterns that ignore case to ASCII letters; without it
+# [A-Za-z] under re.I also takes U+212A (the Kelvin sign) and U+017F.
+_NAME_RE = rf"({PLAYER_NAME_PATTERN})"
+# Where a client connects from: "[::ffff:10.0.0.5]:51000" or, on a
+# server bound to IPv4 only, "10.0.0.5:51000".
+_ENDPOINT_RE = r"(?:\[[^\]]+\]|\d{1,3}(?:\.\d{1,3}){3}):\d+"
 _RE_JOIN_PATTERNS = [
-    re.compile(r"^\s*([A-Za-z0-9_\-\.]+)\s+\[[^\]]+\]:\d+\s+joins\.?\s*$"),
-    re.compile(r"""Player ['"]([^'"]+)['"] has joined the game""", re.I),
-    re.compile(r"\[Audit\]\s+([A-Za-z0-9_\-\.]+)\s+joined\b", re.I),
-    re.compile(r"^\s*([A-Za-z0-9_\-\.]+)\s+joined\b"),
-    re.compile(r"^\s*([A-Za-z0-9_\-\.]+)\s+has joined the game", re.I),
-    re.compile(r"^\s*([A-Za-z0-9_\-\.]+)\s+joins\.?\s*$"),
+    re.compile(rf"^\s*{_NAME_RE}\s+{_ENDPOINT_RE}\s+joins\.?\s*$", re.A),
+    re.compile(rf"""^\s*Player\s+['"]{_NAME_RE}['"]\s+has joined the game\.?\s*$""",
+               re.I | re.A),
+    re.compile(rf"^\s*\[Audit\]\s+{_NAME_RE}\s+joined\.?\s*$", re.I | re.A),
+    re.compile(rf"^\s*{_NAME_RE}\s+joined\.?\s*$", re.A),
+    re.compile(rf"^\s*{_NAME_RE}\s+has joined the game\.?\s*$", re.I | re.A),
+    re.compile(rf"^\s*{_NAME_RE}\s+joins\.?\s*$", re.A),
 ]
 _RE_LEAVE_PATTERNS = [
-    re.compile(r"^\s*Player\s+([A-Za-z0-9_\-\.]+)\s+left\.?\s*$"),
-    re.compile(r"""Player ['"]([^'"]+)['"] has left the game""", re.I),
-    re.compile(r"\[Audit\]\s+Client\s+([A-Za-z0-9_\-\.]+)\s+disconnected", re.I),
-    re.compile(r"^\s*Client\s+([A-Za-z][A-Za-z0-9_\-\.]*)\s+disconnected", re.I),
-    re.compile(r"^\s*([A-Za-z0-9_\-\.]+)\s+left\.?\s*$"),
-    re.compile(r"^\s*([A-Za-z0-9_\-\.]+)\s+has left the game", re.I),
-    # VS sometimes phrases disconnects as "Player Steve got removed."
-    # The \b after "removed" lets us match a plain period or a tail
-    # like "got removed from the player list".
-    re.compile(r"^\s*Player\s+([A-Za-z0-9_\-\.]+)\s+got\s+removed\b", re.I),
+    re.compile(rf"^\s*Player\s+{_NAME_RE}\s+left\.?\s*$", re.A),
+    re.compile(rf"""^\s*Player\s+['"]{_NAME_RE}['"]\s+has left the game\.?\s*$""",
+               re.I | re.A),
+    re.compile(rf"^\s*\[Audit\]\s+Client\s+{_NAME_RE}\s+disconnected\.?\s*$",
+               re.I | re.A),
+    re.compile(rf"^\s*Client\s+([A-Za-z]{_PLAYER_NAME_CHAR}*)\s+disconnected\.?\s*$",
+               re.I | re.A),
+    re.compile(rf"^\s*{_NAME_RE}\s+left\.?\s*$", re.A),
+    re.compile(rf"^\s*{_NAME_RE}\s+has left the game\.?\s*$", re.I | re.A),
+    # "Player Steve got removed. Reason: <free text>". The reason is
+    # not checked, so this pattern stops early.
+    re.compile(rf"^\s*Player\s+{_NAME_RE}\s+got\s+removed\b", re.I | re.A),
 ]
 # Multi-line /list clients output, used by current VS builds:
 #     [23:39:39] [Server Notification] List of online Players
 #     [23:39:39] Playing [2] Fighter199 [::ffff:1.2.3.4]:45893 (50ms) (200s inactive)
 #     [23:39:39] Playing [4] Vlast_ [::ffff:5.6.7.8]:59259 (95ms) (177s inactive)
 # The header opens an accumulation window (handled host-side); each
-# Playing line contributes one name; the next non-matching line closes
-# the window and flushes via _sync_players_from_list.
-_RE_LIST_HEADER = re.compile(r"^\s*List of online Players\s*$", re.I)
+# row of a player contributes one name; the next line that is not a row
+# closes the window and flushes via _sync_players_from_list.
+#
+# There is a row for every connection, whatever state it is in, and
+# the rows of those not in the world yet come first:
+#     [23:39:39] Connecting [7] Unknown [::ffff:9.9.9.9]:51000 (0ms) (2s inactive)
+# A player is somebody who is Playing or Connected ("Connected" is the
+# state the join line is logged in). Every other row is still part of
+# the list. Read as the end of it, a row like the one above would cut
+# the list off before the first player.
+_RE_LIST_HEADER = re.compile(r"^\s*List of online Players\s*$", re.I | re.A)
 _RE_LIST_ENTRY  = re.compile(
-    r"^\s*Playing\s+\[\d+\]\s+([A-Za-z0-9_\-\.]+)\s+\[",
-    re.I)
+    rf"^\s*(?:Playing|Connected)\s+\[\d+\]\s+{_NAME_RE}\s+{_ENDPOINT_RE}(?:\s|$)",
+    re.I | re.A)
+# Any row. Only the state and the number are looked at: the name in a
+# Queued row is the one the client sent, and a name the server allows
+# can have letters this program does not read (see PLAYER_NAME_PATTERN).
+_RE_LIST_ROW    = re.compile(
+    r"^\s*(?:Offline|Connecting|Admitted|Connected|Playing|Queued)\s+\[\d+\]\s",
+    re.I | re.A)
 # Older inline format ("Connected players: a, b, c") — kept for
 # backward compatibility with VS builds that emit this shape.
 _RE_LIST_CLIENTS = re.compile(
-    r"(?:connected players|players online|online players|list of clients)[^:]*:\s*(.+)",
-    re.I)
-_RE_PLAYER_ROLE = re.compile(
-    r"Player\s+has\s+role\s+([A-Za-z][A-Za-z0-9_\-]*)", re.I)
+    r"^\s*(?:there\s+are\s+)?(?:\d+\s+)?"
+    r"(?:connected players|players online|online players|list of clients)"
+    r"[^:]*:\s*(.+)",
+    re.I | re.A)
+LIST_EMPTY_WORDS = ("none", "no one", "-")
+_RE_LIST_SPLIT = re.compile(r"[,;]\s*|\s{2,}", re.A)
+_RE_LIST_NAME = re.compile(_PLAYER_NAME_CHAR + "{2,}")
+# The whole reply, role code included: when two stored player records
+# share a name the server prints one answer per record on one line
+# ("Player has role admin, Player has role suplayer"), and which of
+# them is the player who is online cannot be told from here.
+_RE_PLAYER_ROLE = re.compile(r"^\s*Player\s+has\s+role\s+(\S+)\s*$", re.I | re.A)
+# How every answer to a role lookup starts, the one-per-record answer
+# above included.
+_RE_ROLE_REPLY_START = re.compile(r"^\s*Player\s+has\s+role\s", re.I | re.A)
+# The server reports a console command before it runs it (all but a
+# few: /stop and /stats are not reported):
+#     [Server Notification] Handling Console Command /list clients
+_RE_CONSOLE_ECHO = re.compile(
+    r"^\s*Handling Console Command\s+(\S(?:.*\S)?)\s*$", re.I | re.A)
+
+_REFUSED_LOGIN_MARK = " fails to join ("
+
+
+def _is_refused_login(text: str) -> bool:
+    """True for the line the server logs when it turns a login away:
+
+        <name> fails to join (invalid server password).
+
+    The name is whatever the connecting program sent. It is printed
+    before it is checked, and no account is needed to send it, so the
+    start of this line is not the server's own words. The server's part
+    is the end, and that is what is looked at here.
+    """
+    s = text.rstrip()
+    if s.endswith("."):
+        s = s[:-1]
+    return s.endswith(")") and _REFUSED_LOGIN_MARK in s
+
+
+def _server_text(line: str):
+    """Return a line's text after its timestamps and tag when the server
+    wrote the whole of it, or None for a chat line or a refused login,
+    whose text comes from a player or from the network."""
+    if is_chat_line(line):
+        return None
+    text = strip_log_prefix(line)
+    if _is_refused_login(text):
+        return None
+    return text
+
+
+def _inline_list_names(payload: str):
+    """Return the names in an inline player list, or None when the text
+    after the colon is not a list of names.
+
+    "Players online: 2 / 16 (Amy [50ms], Bob [43ms])" is what /stats
+    prints. It has the same lead-in as a list, and read as one it holds
+    no names, which would empty the player list.
+    """
+    if payload.lower() in LIST_EMPTY_WORDS:
+        return []
+    names = _list_items(payload)
+    if not names or not all(_RE_LIST_NAME.fullmatch(n) for n in names):
+        return None
+    return names
+
+
+def _list_items(payload: str):
+    """The items of an inline player list, without notes in brackets
+    ("alice, (offline)")."""
+    items = (p.strip(" \t") for p in _RE_LIST_SPLIT.split(payload))
+    return [p for p in items if p and not p.startswith("(")]
 
 
 def parse_player_event(line: str):
@@ -210,46 +389,96 @@ def parse_player_event(line: str):
                         (VS 1.20+); host accumulates list_entry
                         events until the next non-list line and
                         then flushes via _sync_players_from_list
-        'list_entry'  — one player in a multi-line /list clients block
+        'list_entry'  — one row of a multi-line /list clients block;
+                        the name is "" for a row that is not a player
+                        (a connection still on its way in)
         None          — line was none of the above
+
+    A chat line is never an event (see `is_chat_line`), and neither is
+    the line for a refused login (see `_is_refused_login`), which
+    always has a log tag. A line with no tag that ends the same way is
+    an event only when it is a /list clients row.
     """
-    stripped = strip_log_prefix(line)
+    stripped = _server_text(line)
+    if stripped is None:
+        # The name in a Queued row is the one the client sent, so a row
+        # can end like a refused login. It is still a row, and names
+        # nobody. The tag is left on for this test: a row has none, and
+        # a refused login, which always has one, cannot pass for a row.
+        if _RE_LIST_ROW.match(_strip_timestamps(line)):
+            return ("list_entry", "")
+        return (None, None)
     for pat in _RE_JOIN_PATTERNS:
-        m = pat.search(stripped)
+        m = pat.match(stripped)
         if m:
             return ("join", m.group(1))
     for pat in _RE_LEAVE_PATTERNS:
-        m = pat.search(stripped)
+        m = pat.match(stripped)
         if m:
             return ("leave", m.group(1))
     # Try the multi-line format first — it's the current VS shape.
-    if _RE_LIST_HEADER.search(stripped):
+    if _RE_LIST_HEADER.match(stripped):
         return ("list_header", "")
-    m = _RE_LIST_ENTRY.search(stripped)
+    m = _RE_LIST_ENTRY.match(stripped)
     if m:
         return ("list_entry", m.group(1))
+    if _RE_LIST_ROW.match(stripped):
+        return ("list_entry", "")
     # Fallback to the older inline "Connected players: …" format.
-    m = _RE_LIST_CLIENTS.search(stripped)
+    m = _RE_LIST_CLIENTS.match(stripped)
     if m:
-        return ("list", m.group(1).strip().rstrip("."))
+        payload = m.group(1).strip(" \t").rstrip(".")
+        if _inline_list_names(payload) is not None:
+            return ("list", payload)
     return (None, None)
 
 
 def split_client_list(payload: str):
-    if not payload or payload.lower() in ("none", "no one", "-"):
+    if not payload or payload.lower() in LIST_EMPTY_WORDS:
         return []
-    names = [n.strip() for n in re.split(r"[,;]\s*|\s{2,}", payload)
-             if n.strip() and not n.strip().startswith("(")]
-    return [n for n in names if re.match(r"^[A-Za-z0-9_\-\.]{2,}$", n)]
+    return [n for n in _list_items(payload) if _RE_LIST_NAME.fullmatch(n)]
 
 
 def parse_role_response(line: str):
-    """Parse 'Player has role X' → role string (lowercase), or None."""
-    stripped = strip_log_prefix(line)
-    m = _RE_PLAYER_ROLE.search(stripped)
+    """Parse 'Player has role X' → role string (lowercase), or None.
+
+    The reply does not say which player it is about; the caller has to
+    know that (see core/role_lookup.py). The reply is the whole line;
+    a chat line or a refused login is never one.
+    """
+    text = _server_text(line)
+    if text is None:
+        return None
+    m = _RE_PLAYER_ROLE.match(text)
     if m:
         return m.group(1).lower()
     return None
+
+
+def is_role_reply(line: str) -> bool:
+    """True when the line is the server's answer to a role lookup,
+    whether or not one role can be read from it.
+
+    An answer nothing can be read from (see _RE_PLAYER_ROLE) is still
+    the answer to its lookup, and the caller has to count it as one:
+    left uncounted, the next role reply would be taken for it.
+    """
+    text = _server_text(line)
+    return text is not None and bool(_RE_ROLE_REPLY_START.match(text))
+
+
+def parse_console_echo(line: str):
+    """Return the console command the server says it is handling
+    ("/list clients"), or None when the line is not that report.
+
+    The command comes back whole. Words inside it that look like
+    another report or another command stay part of it.
+    """
+    text = _server_text(line)
+    if text is None:
+        return None
+    m = _RE_CONSOLE_ECHO.match(text)
+    return m.group(1) if m else None
 
 
 # -----------------------------------------------------------------------
